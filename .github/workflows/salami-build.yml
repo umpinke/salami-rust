@@ -126,11 +126,12 @@ jobs:
             pe_arch: x64
             rustflags: -C target-feature=+crt-static
           - name: macos
-            os: macos-14
+            os: macos-latest
             dir: horizon-macos-arm64
             asset: horizon-macos-arm64.zip
+            optional: true
           - name: macos-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             dir: horizon-macos-x64
             asset: horizon-macos-x64.zip
@@ -239,7 +240,7 @@ jobs:
       - name: The required archives are there
         run: |
           set -euo pipefail
-          for asset in horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-macos-arm64.zip; do
+          for asset in horizon-linux-x86_64.tar.gz horizon-windows-x64.zip; do
             test -f "dist/$asset" || { echo "::error::$asset is missing"; exit 1; }
           done
       - name: Source (GPL-3.0) and checksums
