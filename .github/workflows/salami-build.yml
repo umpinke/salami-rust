@@ -1,0 +1,263 @@
+name: Salami Rust build
+# Baut Salami Rust (Horizon, Minecraft Java 26.3 in Rust) auf GitHubs eigenen Runnern für Linux, Windows und
+# macOS und veröffentlicht ein Release mit SHA256SUMS und dem Quellcode. Der Salami Launcher (Rust Beta) lädt
+# das neueste Release. Abgeleitet von Horizons game-build.yml, ohne deren Mac mini, Signatur und Secrets.
+# Minecraft selbst lädt nur der Exporter-Job von Mojang, um Horizons eigene Exporter zu kompilieren; davon
+# verlässt nichts den Runner außer den kompilierten Klassen aus mods/horizon/src/test/java.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+permissions:
+  contents: read
+concurrency:
+  group: salami-build
+  cancel-in-progress: true
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      nightly: ${{ steps.v.outputs.nightly }}
+    steps:
+      - id: v
+        run: |
+          date=$(date -u +%Y-%m-%d)
+          short=${GITHUB_SHA::7}
+          echo "version=salami-$date-$short" >> "$GITHUB_OUTPUT"
+          echo "nightly=$date $short" >> "$GITHUB_OUTPUT"
+
+  wasm-std:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rust-src
+          targets: wasm32-unknown-unknown
+      - name: Build the shared wasm standard library
+        run: |
+          mkdir -p wasm-std
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-std
+          path: wasm-std/horizon-wasm-std.wasm
+          if-no-files-found: error
+          retention-days: 3
+
+  exporters:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: exporters
+      - name: The preparer
+        run: cargo build --release --locked -p horizon-prepare
+      - name: Minecraft 26.3 from Mojang (build input only)
+        run: python3 tools/salami/fetch_vanilla.py "$RUNNER_TEMP/vanilla"
+      - name: Import the pinned jars and prepare once
+        run: |
+          set -euo pipefail
+          v="$RUNNER_TEMP/vanilla"
+          target/release/horizon-prepare --prepare --root "$PWD" \
+            --server-jar "$v/vanilla/server-26.3.jar" --version-json "$v/vanilla/26.3.json" \
+            --client-jar "$v/versions/26.3/26.3.jar" --libraries-dir "$v/libraries" --assets-dir "$v/assets" \
+            --java-home "$JAVA_HOME"
+      - name: Compile and validate the exporters
+        run: |
+          set -euo pipefail
+          rm -rf .local/exporters
+          bundle=$(target/release/horizon-prepare compile-exporters --root "$PWD" | tail -1)
+          mkdir -p exporters
+          cp -R "$bundle/server" "$bundle/client" "$bundle/manifest.json" exporters/
+          # Nur Horizons eigene Klassen und ihr Manifest verlassen den Runner.
+          stray=$(find exporters -type f ! -path exporters/manifest.json \
+            ! \( -name '*.class' \( -path 'exporters/server/dev/horizonlab/parity/*' -o -path 'exporters/client/dev/horizonlab/parity/*' \) \))
+          [ -z "$stray" ] || { echo "::error::not one of our classes: $stray"; exit 1; }
+          python3 tools/check_prepare_exporters.py --binary target/release/horizon-prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: original-exporters
+          path: exporters/
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: [version, exporters, wasm-std]
+    name: build ${{ matrix.name }}
+    continue-on-error: ${{ matrix.optional == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            dir: horizon-linux-x86_64
+            asset: horizon-linux-x86_64.tar.gz
+          - name: windows
+            os: windows-latest
+            dir: horizon-windows-x64
+            asset: horizon-windows-x64.zip
+            exe: .exe
+            pe_arch: x64
+            rustflags: -C target-feature=+crt-static
+          - name: macos
+            os: macos-14
+            dir: horizon-macos-arm64
+            asset: horizon-macos-arm64.zip
+          - name: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            dir: horizon-macos-x64
+            asset: horizon-macos-x64.zip
+            optional: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      HORIZON_VERSION: ${{ needs.version.outputs.version }}
+      HORIZON_NIGHTLY: ${{ needs.version.outputs.nightly }}
+      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build-${{ matrix.name }}
+      - name: ALSA and udev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Build the game, horizon-ctl, horizon-prepare and horizon-server
+        run: |
+          cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} \
+            -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl \
+            -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+      - name: The official game under the name players get
+        run: cp -f "$BIN/horizon-official${{ matrix.exe }}" "$BIN/horizon-client${{ matrix.exe }}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-std
+          path: wasm-std
+      - name: The shared wasm standard library beside the game
+        run: cp wasm-std/horizon-wasm-std.wasm "$BIN/horizon-wasm-std.wasm"
+      - name: Verify Windows executable architecture
+        if: runner.os == 'Windows'
+        run: |
+          python tools/check_pe_arch.py "${{ matrix.pe_arch }}" \
+            "$BIN/horizon-client.exe" "$BIN/horizon-ctl.exe" "$BIN/horizon-prepare.exe" "$BIN/horizon-server.exe"
+      - name: Every program starts
+        if: ${{ !matrix.target }}
+        run: |
+          set -euo pipefail
+          "$BIN/horizon-client${{ matrix.exe }}" --help | grep -q -- '--resources'
+          "$BIN/horizon-ctl${{ matrix.exe }}" --help > /dev/null
+          "$BIN/horizon-prepare${{ matrix.exe }}" --help | grep -q -- '--minecraft-dir'
+          for binary in horizon-prepare horizon-server; do
+            out=$("$BIN/$binary${{ matrix.exe }}" --version | tr -d '\r')
+            echo "$out"
+            [[ "$out" == "$binary $HORIZON_VERSION" ]] || { echo "::error::expected $binary $HORIZON_VERSION"; exit 1; }
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: original-exporters
+          path: exporters
+      - name: Package
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- package "$BIN/horizon-client${{ matrix.exe }}" "dist/${{ matrix.dir }}"
+          if [[ "${{ matrix.name }}" == windows ]]; then
+            python tools/ci/fetch_dxc.py "dist/${{ matrix.dir }}"
+          fi
+          cp tools/salami/SALAMI.txt "dist/${{ matrix.dir }}/SALAMI.txt"
+          cd dist
+          rm -f "${{ matrix.asset }}"
+          case "${{ matrix.asset }}" in
+            *.tar.gz) tar czf "${{ matrix.asset }}" "${{ matrix.dir }}" ;;
+            *) if [[ "$RUNNER_OS" == Windows ]]; then 7z a -tzip "${{ matrix.asset }}" "${{ matrix.dir }}" > /dev/null
+               else ditto -c -k --norsrc --noextattr --noqtn --keepParent "${{ matrix.dir }}" "${{ matrix.asset }}"; fi ;;
+          esac
+          ls -l "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [version, build]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: horizon-*
+          path: dist
+          merge-multiple: true
+      - name: The required archives are there
+        run: |
+          set -euo pipefail
+          for asset in horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-macos-arm64.zip; do
+            test -f "dist/$asset" || { echo "::error::$asset is missing"; exit 1; }
+          done
+      - name: Source (GPL-3.0) and checksums
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz --prefix="salami-rust-${GITHUB_SHA::7}/" -o dist/horizon-source.tar.gz HEAD
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NIGHTLY: ${{ needs.version.outputs.nightly }}
+        run: |
+          set -euo pipefail
+          notes="Salami Rust $NIGHTLY: Horizon (Minecraft Java Edition 26.3 in Rust), gebaut aus ${GITHUB_SHA}.
+
+          Zum Spielen: Salami Launcher → Einstellungen → Rust Beta. Die Dateien hier installiert der Launcher; allein laufen sie nicht.
+          Inoffiziell, nicht von Mojang oder Microsoft. Horizon: https://playhorizon.dev (MIT, LGPL-3.0, GPL-3.0). Quellcode: horizon-source.tar.gz."
+          gh release create "$VERSION" dist/* --title "Salami Rust $NIGHTLY" --notes "$notes" --target "$GITHUB_SHA" --latest
