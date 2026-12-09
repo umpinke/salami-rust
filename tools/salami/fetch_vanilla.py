@@ -11,9 +11,11 @@ def save(url, path, sha1=None):
     if os.path.exists(path) and (not sha1 or hashlib.sha1(open(path,'rb').read()).hexdigest()==sha1): return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data = get(url); open(path,'wb').write(data)
-man = json.loads(get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"))
-v = [x for x in man["versions"] if x["id"]==VERSION][0]
-raw = get(v["url"]); vj = json.loads(raw)
+# Horizon accepts only the version file research-lock.json pins; Mojang may have republished it.
+pin = json.load(open(os.path.join(os.path.dirname(__file__), "..", "..", "research-lock.json")))["minecraft"]["manifest_sha1"]
+raw = get(f"https://piston-meta.mojang.com/v1/packages/{pin}/{VERSION}.json")
+assert hashlib.sha1(raw).hexdigest() == pin, "pinned version file does not match its sha1"
+vj = json.loads(raw)
 os.makedirs(f"{meta}/vanilla", exist_ok=True); open(f"{meta}/vanilla/{VERSION}.json","wb").write(raw)
 save(vj["downloads"]["client"]["url"], f"{meta}/versions/{VERSION}/{VERSION}.jar", vj["downloads"]["client"]["sha1"])
 save(vj["downloads"]["server"]["url"], f"{meta}/vanilla/server-{VERSION}.jar", vj["downloads"]["server"]["sha1"])
